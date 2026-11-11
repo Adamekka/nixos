@@ -152,6 +152,7 @@
       ntfs3g
       nur.repos.Adamekka.alvr-git
       nur.repos.Adamekka.chatgpt
+      nur.repos.Adamekka.curseforge
       nur.repos.Adamekka.etterna
       nur.repos.Adamekka.gdstash
       nur.repos.Adamekka.github-desktop
