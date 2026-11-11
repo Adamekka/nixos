@@ -485,6 +485,13 @@
       enable = true;
       openFirewall = true;
     };
+    syncthing = {
+      # Keep the existing device identity and GUI-configured shares.
+      dataDir = "/var/lib/syncthing";
+      enable = true;
+      group = "users";
+      user = "adamekka";
+    };
     tailscale.enable = true;
     tumbler.enable = true;
     xserver = {
@@ -518,6 +525,9 @@
     };
     tmpfiles.rules = [
       "L+ /bin/bash - - - - ${pkgs.bash}/bin/bash"
+      # Transfer existing state ownership when changing the Syncthing service user.
+      "Z ${config.services.syncthing.dataDir} - ${config.services.syncthing.user} ${config.services.syncthing.group} - -"
+      "d ${config.services.syncthing.dataDir} 0700 ${config.services.syncthing.user} ${config.services.syncthing.group} - -"
     ];
     user.services.polkit-gnome-authentication-agent-1 = {
       after = [ "graphical-session.target" ];
