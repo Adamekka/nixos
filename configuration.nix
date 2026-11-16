@@ -187,6 +187,10 @@
       starship
       # stoat-desktop
       sway-contrib.grimshot
+      (t3code.override {
+        enableClaude = true;
+        enableCodex = true;
+      })
       telegram-desktop
       tldr
       tokei
