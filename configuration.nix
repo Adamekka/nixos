@@ -261,13 +261,47 @@
     };
     hostName = "nixos";
     networkmanager = {
+      # The card supports one channel for AP + client, so the hotspot must follow the uplink.
+      dispatcherScripts =
+        map
+          (type: {
+            inherit type;
+            source = pkgs.writeShellScript "nixos-hotspot-dispatcher" ''
+              systemctl=${config.systemd.package}/bin/systemctl
+              case "$1:$2" in
+                # NetworkManager waits for pre-down before it switches networks, so block until the
+                # radio is free. A lost connection skips pre-down and only sends down.
+                wlp15s0:pre-down | wlp15s0:down)
+                  "$systemctl" stop nixos-hotspot.service
+                  ;;
+                # The service skips itself unless the uplink is Cviklovi.
+                wlp15s0:up)
+                  "$systemctl" restart --no-block nixos-hotspot.service
+                  ;;
+                # The access point can stop while the uplink stays connected.
+                nixos:down)
+                  "$systemctl" is-active --quiet nixos-hotspot.service || exit 0
+                  device=$(${config.networking.networkmanager.package}/bin/nmcli -g GENERAL.STATE,GENERAL.REASON device show nixos)
+                  case "$device" in
+                    # Ignore a stale down event if the hotspot has already reconnected.
+                    100*) ;;
+                    # A manual stop must also release the idle interface until the next uplink.
+                    *$'\n39 '*) "$systemctl" stop --no-block nixos-hotspot.service ;;
+                    *) "$systemctl" restart --no-block nixos-hotspot.service ;;
+                  esac
+                  ;;
+              esac
+            '';
+          })
+          [
+            "basic"
+            "pre-down"
+          ];
       enable = true;
       ensureProfiles.profiles.nixos-hotspot = {
         connection = {
-          autoconnect = true;
-          autoconnect-priority = 100;
-          # Retry indefinitely so a temporary radio failure does not disable the hotspot.
-          autoconnect-retries = 0;
+          # nixos-hotspot.service decides when the hotspot runs.
+          autoconnect = false;
           id = "nixos";
           interface-name = "nixos";
           type = "wifi";
@@ -275,10 +309,8 @@
         };
         ipv4.method = "shared";
         ipv6.method = "disabled";
+        # nixos-hotspot.service sets the band and channel to match the uplink on every start.
         wifi = {
-          band = "a";
-          # The card supports one channel for AP + client; match the existing 5 GHz uplink.
-          channel = 36;
           mode = "ap";
           ssid = "nixos";
         };
@@ -291,6 +323,12 @@
           proto = "rsn;";
           psk = "nixos123";
         };
+      };
+      # Keep NetworkManager from scanning or joining networks on the idle hotspot interface.
+      # nmcli can't override the `unmanaged` option, but it can override this setting.
+      settings.device-nixos-hotspot = {
+        managed = false;
+        match-device = "interface-name:nixos";
       };
     };
     wireless.userControlled = true;
@@ -513,19 +551,97 @@
 
   systemd = {
     coredump.enable = false;
-    services.NetworkManager-ensure-profiles = {
-      after = [ "sys-subsystem-net-devices-nixos.device" ];
-      # Activate the declared hotspot even if the old saved profile connected first.
-      postStart = ''
-        ${pkgs.networkmanager}/bin/nmcli connection up nixos
-      '';
-      requires = [ "sys-subsystem-net-devices-nixos.device" ];
-      # The interface can appear before the supplicant is ready; retry activation failures.
-      serviceConfig = {
-        Restart = "on-failure";
-        RestartSec = 5;
+    services = {
+      nixos-hotspot = {
+        # Stopping before NetworkManager matters: it can't answer nmcli while it shuts down.
+        after = [
+          "NetworkManager-ensure-profiles.service"
+          "NetworkManager.service"
+          "sys-subsystem-net-devices-nixos.device"
+        ];
+        description = "Wi-Fi hotspot while connected to Cviklovi";
+        # Untranslated nmcli output, because the scripts below compare it.
+        environment.LC_ALL = "C";
+        onFailure = [ "nixos-hotspot-alert.service" ];
+        path = [
+          config.networking.networkmanager.package
+          pkgs.iproute2
+        ];
+        # Runs after every stop, including failed and cancelled starts.
+        postStop = ''
+          # Unlike `nmcli connection down`, this doesn't wait for the dispatcher, which may be
+          # blocked in pre-down waiting for this very command.
+          nmcli device set nixos managed down
+          # NetworkManager leaves the address behind when it stops managing an interface, and
+          # would later mistake it for an external connection.
+          ip address flush dev nixos
+        '';
+        requires = [ "NetworkManager.service" ];
+        script = ''
+          hotspot=${config.networking.networkmanager.ensureProfiles.profiles.nixos-hotspot.connection.uuid}
+          channel=$(nmcli -g ACTIVE,CHAN device wifi list ifname wlp15s0 --rescan no | sed -n 's/^yes://p')
+          case "$channel" in
+            [1-9] | 1[0-4]) band=bg ;;
+            [1-9][0-9] | [1-9][0-9][0-9]) band=a ;;
+            *)
+              echo "Could not read the Wi-Fi channel of Cviklovi (got '$channel')." >&2
+              exit 1
+              ;;
+          esac
+          nmcli connection modify --temporary uuid "$hotspot" \
+            802-11-wireless.band "$band" 802-11-wireless.channel "$channel"
+
+          nmcli device set nixos managed up
+          # The interface becomes available (state 30) only once the supplicant has claimed it.
+          # If it never does, the activation below fails with NetworkManager's own reason.
+          for _ in {1..50}; do
+            state=$(nmcli -g GENERAL.STATE device show nixos)
+            [[ $state == 30* ]] && break
+            sleep 0.2
+          done
+          # Keep stdout out of the journal so failure alerts only quote errors.
+          nmcli --wait 30 connection up uuid "$hotspot" ifname nixos >/dev/null
+        '';
+        serviceConfig = {
+          # Exit 1 skips the start without failing. Exit 255 fails it and alerts.
+          ExecCondition = pkgs.writeShellScript "nixos-hotspot-condition" ''
+            networks=$(nmcli -g ACTIVE,SSID device wifi list ifname wlp15s0 --rescan no) || exit 255
+            grep -qxF "yes:Cviklovi" <<<"$networks"
+          '';
+          RemainAfterExit = true;
+          # Leaving Cviklovi during startup cancels it, which is not a failure.
+          SuccessExitStatus = "SIGTERM";
+          TimeoutStartSec = 60;
+          # Bounds how long a stuck release can delay switching networks.
+          TimeoutStopSec = 5;
+          Type = "oneshot";
+        };
+        # Bound repeated hotspot failures. Uplink reconnections also count as starts.
+        startLimitBurst = 10;
+        startLimitIntervalSec = 300;
+        # Wait for the interface at boot, but let nmcli report a missing device to the alert.
+        wants = [ "sys-subsystem-net-devices-nixos.device" ];
       };
-      unitConfig.StartLimitIntervalSec = 0;
+      nixos-hotspot-alert = {
+        description = "Desktop alert for a failed Wi-Fi hotspot";
+        path = [ config.programs.hyprland.package ];
+        script = ''
+          export XDG_RUNTIME_DIR=/run/user/$UID
+          if [[ -z $(hyprctl instances) ]]; then
+            echo "No Hyprland session yet; the user service shows this failure after login."
+            exit 0
+          fi
+          result=$(systemctl show --property=Result --value nixos-hotspot.service)
+          invocation=$(systemctl show --property=InvocationID --value nixos-hotspot.service)
+          cause=$(journalctl --quiet --output=cat _SYSTEMD_INVOCATION_ID="$invocation" | tr '\n' ' ')
+          hyprctl --instance 0 notify 3 300000 "rgb(ff5555)" \
+            "Wi-Fi hotspot failed ($result). $cause To retry, run sudo systemctl reset-failed nixos-hotspot && sudo systemctl restart nixos-hotspot"
+        '';
+        serviceConfig = {
+          Type = "oneshot";
+          User = "adamekka";
+        };
+      };
     };
     tmpfiles.rules = [
       "L+ /bin/bash - - - - ${pkgs.bash}/bin/bash"
@@ -533,6 +649,16 @@
       "Z ${config.services.syncthing.dataDir} - ${config.services.syncthing.user} ${config.services.syncthing.group} - -"
       "d ${config.services.syncthing.dataDir} 0700 ${config.services.syncthing.user} ${config.services.syncthing.group} - -"
     ];
+    # Shows hotspot failures from before login, when there was no desktop to alert.
+    user.services.nixos-hotspot-alert = {
+      inherit (config.systemd.services.nixos-hotspot-alert) description path script;
+      after = [ "graphical-session.target" ];
+      serviceConfig = {
+        ExecCondition = "${config.systemd.package}/bin/systemctl is-failed --quiet nixos-hotspot.service";
+        Type = "oneshot";
+      };
+      wantedBy = [ "graphical-session.target" ];
+    };
     user.services.polkit-gnome-authentication-agent-1 = {
       after = [ "graphical-session.target" ];
       description = "polkit-gnome-authentication-agent-1";
