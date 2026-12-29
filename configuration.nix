@@ -1,5 +1,8 @@
 { config, pkgs, ... }:
 
+let
+  proton-cachyos = pkgs.nur.repos.forkprince.proton-cachyos-v3-bin; # v4 was removed
+in
 {
   imports = [
     # Include the results of the hardware scan.
@@ -137,7 +140,19 @@
       lmstudio
       lsfg-vk
       lsfg-vk-ui
-      lutris
+      # Lutris can't see Steam's Nix-installed Proton: it searches inside each listed folder, while
+      # Steam's list points straight at the tools. Games select this one by its folder name, which
+      # must stay the same across updates because Lutris silently downloads GE-Proton for unknown names.
+      (symlinkJoin {
+        inherit (lutris) name;
+        nativeBuildInputs = [ makeWrapper ];
+        paths = [ lutris ];
+        postBuild = ''
+          wrapProgram $out/bin/lutris --set STEAM_EXTRA_COMPAT_TOOLS_PATHS ${
+            linkFarm "lutris-compat-tools" { Proton-CachyOS = proton-cachyos.steamcompattool; }
+          }
+        '';
+      })
       # mako
       # mangohud
       # mangojuice
@@ -431,7 +446,7 @@
       enable = true;
       extest.enable = true;
       extraCompatPackages = with pkgs; [
-        nur.repos.forkprince.proton-cachyos-v3-bin # v4 was removed
+        proton-cachyos
         proton-ge-bin
       ];
       gamescopeSession.enable = true;
