@@ -22,12 +22,17 @@ runs, a desktop app that still has its own server shows an error and quits.
 3. In the desktop app's connection settings, turn off **Local environment**. This
    stops its server and all its agents.
 4. Reboot and log in.
-5. Run `t3 pair` in a terminal.
+5. Run `t3 pair --base-dir ~/.t3` in a terminal. Without the option, a linked
+   Git worktree looks for a server in its own `.t3` folder.
 6. In the desktop app, choose **Add environment** and enter `http://127.0.0.1:3773`
    and the pairing code.
 
-If you rebooted before step 3, run `systemctl --user stop t3code`, open the desktop
-app, turn off **Local environment**, and run `systemctl --user start t3code`.
+If the service already runs and the desktop app shows an error and quits, turn off
+**Local environment** while the app is closed. In `~/.t3/userdata/desktop-settings.json`,
+add `"localEnvironmentEnabled": false` to the existing object and keep the rest. If
+the file is missing or empty, write `{"localEnvironmentEnabled": false}`. The app
+treats a missing key or invalid JSON as on. The service doesn't read this file, so it
+and its agents keep running. Then open the app and continue with step 5.
 
 Don't run `t3 up` or `t3 service install`. They install a second service for the same data.
 
@@ -47,7 +52,8 @@ agents need to open windows or control Hyprland.
 
 The server restarts by itself after a crash. The alert means it gave up, either
 after five failed starts within five minutes or because another server uses `~/.t3`
-(exit 78). For exit 78, turn off **Local environment** in the desktop app. Then retry:
+(exit 78). For exit 78, let agents in the desktop app finish, because the next step
+stops them. Turn off **Local environment** in the app. Then retry:
 
 ```sh
 systemctl --user reset-failed t3code && systemctl --user restart t3code
