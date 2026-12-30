@@ -625,6 +625,8 @@ in
   systemd = {
     coredump.enable = false;
     services = {
+      # Docker restarts itself. The default mode would alert on every crash, not just the final one.
+      docker.serviceConfig.RestartMode = "direct";
       nixos-hotspot = {
         # Stopping before NetworkManager matters: it can't answer nmcli while it shuts down.
         after = [
