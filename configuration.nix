@@ -1,6 +1,44 @@
 { config, pkgs, ... }:
 
 let
+  # Alerts when a system service fails for good, or after login if it failed before that.
+  alertOnFailure =
+    {
+      logLines,
+      name,
+      service,
+    }:
+    {
+      systemd = {
+        services = {
+          ${service}.onFailure = [ "${service}-alert.service" ];
+          "${service}-alert" = {
+            description = "Desktop alert for a failed ${name}";
+            path = [ config.programs.hyprland.package ];
+            script = ''
+              result=$(systemctl show --property=Result --value ${service}.service)
+              invocation=$(systemctl show --property=InvocationID --value ${service}.service)
+              cause=$(journalctl --quiet --output=cat --lines=${logLines} _SYSTEMD_INVOCATION_ID="$invocation" | tr '\n' ' ')
+              ${notifyDesktop} \
+                "${name} failed ($result). $cause To retry, run sudo systemctl reset-failed ${service} && sudo systemctl restart ${service}"
+            '';
+            serviceConfig = {
+              Type = "oneshot";
+              User = "adamekka";
+            };
+          };
+        };
+        user.services."${service}-alert" = {
+          inherit (config.systemd.services."${service}-alert") description path script;
+          after = [ "graphical-session.target" ];
+          serviceConfig = {
+            ExecCondition = "${config.systemd.package}/bin/systemctl is-failed --quiet ${service}.service";
+            Type = "oneshot";
+          };
+          wantedBy = [ "graphical-session.target" ];
+        };
+      };
+    };
   # Needs hyprctl on the caller's PATH.
   notifyDesktop = pkgs.writeShellScript "notify-desktop" ''
     export XDG_RUNTIME_DIR=/run/user/$UID
@@ -21,6 +59,16 @@ in
     # Include the results of the hardware scan.
     ./hardware-configuration.nix
     # ./synapse.nix
+    (alertOnFailure {
+      logLines = "1"; # Docker logs its whole startup, and the reason it stopped comes last.
+      name = "Docker daemon";
+      service = "docker";
+    })
+    (alertOnFailure {
+      logLines = "all";
+      name = "Wi-Fi hotspot";
+      service = "nixos-hotspot";
+    })
   ];
 
   boot = {
@@ -587,7 +635,6 @@ in
         description = "Wi-Fi hotspot while connected to Cviklovi";
         # Untranslated nmcli output, because the scripts below compare it.
         environment.LC_ALL = "C";
-        onFailure = [ "nixos-hotspot-alert.service" ];
         path = [
           config.networking.networkmanager.package
           pkgs.iproute2
@@ -647,21 +694,6 @@ in
         # Wait for the interface at boot, but let nmcli report a missing device to the alert.
         wants = [ "sys-subsystem-net-devices-nixos.device" ];
       };
-      nixos-hotspot-alert = {
-        description = "Desktop alert for a failed Wi-Fi hotspot";
-        path = [ config.programs.hyprland.package ];
-        script = ''
-          result=$(systemctl show --property=Result --value nixos-hotspot.service)
-          invocation=$(systemctl show --property=InvocationID --value nixos-hotspot.service)
-          cause=$(journalctl --quiet --output=cat _SYSTEMD_INVOCATION_ID="$invocation" | tr '\n' ' ')
-          ${notifyDesktop} \
-            "Wi-Fi hotspot failed ($result). $cause To retry, run sudo systemctl reset-failed nixos-hotspot && sudo systemctl restart nixos-hotspot"
-        '';
-        serviceConfig = {
-          Type = "oneshot";
-          User = "adamekka";
-        };
-      };
     };
     tmpfiles.rules = [
       "L+ /bin/bash - - - - ${pkgs.bash}/bin/bash"
@@ -669,16 +701,6 @@ in
       "Z ${config.services.syncthing.dataDir} - ${config.services.syncthing.user} ${config.services.syncthing.group} - -"
       "d ${config.services.syncthing.dataDir} 0700 ${config.services.syncthing.user} ${config.services.syncthing.group} - -"
     ];
-    # Shows hotspot failures from before login, when there was no desktop to alert.
-    user.services.nixos-hotspot-alert = {
-      inherit (config.systemd.services.nixos-hotspot-alert) description path script;
-      after = [ "graphical-session.target" ];
-      serviceConfig = {
-        ExecCondition = "${config.systemd.package}/bin/systemctl is-failed --quiet nixos-hotspot.service";
-        Type = "oneshot";
-      };
-      wantedBy = [ "graphical-session.target" ];
-    };
     user.services.polkit-gnome-authentication-agent-1 = {
       after = [ "graphical-session.target" ];
       description = "polkit-gnome-authentication-agent-1";
@@ -763,10 +785,11 @@ in
     shell = pkgs.fish;
   };
 
-  # virtualisation = {
-  #   docker.enable = true;
-  #   libvirtd.enable = true;
-  # };
+  virtualisation = {
+    # Agents run project tests against databases in containers.
+    docker.enable = true;
+    # libvirtd.enable = true;
+  };
 
   xdg.portal = {
     enable = true;
