@@ -1,7 +1,20 @@
 { config, pkgs, ... }:
 
 let
+  # Needs hyprctl on the caller's PATH.
+  notifyDesktop = pkgs.writeShellScript "notify-desktop" ''
+    export XDG_RUNTIME_DIR=/run/user/$UID
+    if [[ -z $(hyprctl instances) ]]; then
+      echo "No Hyprland session yet; the user service shows this failure after login."
+      exit 0
+    fi
+    hyprctl --instance 0 notify 3 300000 "rgb(ff5555)" "$1"
+  '';
   proton-cachyos = pkgs.nur.repos.forkprince.proton-cachyos-v3-bin; # v4 was removed
+  t3code = pkgs.t3code.override {
+    enableClaude = true;
+    enableCodex = true;
+  };
 in
 {
   imports = [
@@ -202,10 +215,7 @@ in
       starship
       # stoat-desktop
       sway-contrib.grimshot
-      (t3code.override {
-        enableClaude = true;
-        enableCodex = true;
-      })
+      t3code
       telegram-desktop
       tldr
       tokei
@@ -641,15 +651,10 @@ in
         description = "Desktop alert for a failed Wi-Fi hotspot";
         path = [ config.programs.hyprland.package ];
         script = ''
-          export XDG_RUNTIME_DIR=/run/user/$UID
-          if [[ -z $(hyprctl instances) ]]; then
-            echo "No Hyprland session yet; the user service shows this failure after login."
-            exit 0
-          fi
           result=$(systemctl show --property=Result --value nixos-hotspot.service)
           invocation=$(systemctl show --property=InvocationID --value nixos-hotspot.service)
           cause=$(journalctl --quiet --output=cat _SYSTEMD_INVOCATION_ID="$invocation" | tr '\n' ' ')
-          hyprctl --instance 0 notify 3 300000 "rgb(ff5555)" \
+          ${notifyDesktop} \
             "Wi-Fi hotspot failed ($result). $cause To retry, run sudo systemctl reset-failed nixos-hotspot && sudo systemctl restart nixos-hotspot"
         '';
         serviceConfig = {
@@ -687,6 +692,60 @@ in
       wantedBy = [ "graphical-session.target" ];
       wants = [ "graphical-session.target" ];
     };
+    user.services.t3code = {
+      description = "T3 Code server";
+      onFailure = [ "t3code-alert.service" ];
+      # A rebuild started by an agent in T3 Code must not kill that agent.
+      restartIfChanged = false;
+      serviceConfig = {
+        # A login shell gives agents the same environment as a terminal.
+        ExecStart = ''${pkgs.fish}/bin/fish --login --command "exec ${t3code}/bin/t3 serve --host 0.0.0.0 --port 3773 --base-dir %h/.t3 %h"'';
+        # Let T3 Code shut its agents down itself, and survive one of them running out of memory.
+        KillMode = "mixed";
+        OOMPolicy = "continue";
+        Restart = "always";
+        # Another server owns the data folder, so retrying can't help.
+        RestartPreventExitStatus = 78;
+        RestartSec = 5;
+        # Stdout has a pairing token that must stay out of the journal. Errors go to stderr,
+        # which would follow stdout to null by default.
+        StandardError = "journal";
+        StandardOutput = "null";
+        # T3 Code exits with 130 on a normal stop, which must not alert.
+        SuccessExitStatus = 130;
+        # The desktop session exports these guards, which would make fish skip the system environment.
+        UnsetEnvironment = "__NIXOS_SET_ENVIRONMENT_DONE __fish_nixos_env_preinit_sourced";
+      };
+      startLimitBurst = 5;
+      startLimitIntervalSec = 300;
+      # SDDM's user has its own systemd manager, which would start this too.
+      unitConfig.ConditionUser = "adamekka";
+      wantedBy = [ "default.target" ];
+    };
+    # Runs on failure, and again after login for failures from before it.
+    user.services.t3code-alert = {
+      after = [ "graphical-session.target" ];
+      description = "Desktop alert for a failed T3 Code server";
+      path = [ config.programs.hyprland.package ];
+      script = ''
+        status=$(systemctl --user show --property=ExecMainStatus --value t3code.service)
+        if [[ $status == 78 ]]; then
+          cause="Another T3 Code, probably the desktop app, already uses ~/.t3. Turn off Local environment in the app's connection settings."
+        else
+          invocation=$(systemctl --user show --property=InvocationID --value t3code.service)
+          # Quote only the last error and its cause, without the stack traces around them.
+          error=$(journalctl --quiet --output=cat _SYSTEMD_INVOCATION_ID="$invocation" | grep -vE '^ +at ' | grep -A1 ERROR | tail -n 2 | tr '\n' ' ')
+          cause="$error For details, run journalctl --user -u t3code."
+        fi
+        ${notifyDesktop} \
+          "T3 Code server failed (exit $status). $cause To retry, run systemctl --user reset-failed t3code && systemctl --user restart t3code"
+      '';
+      serviceConfig = {
+        ExecCondition = "${config.systemd.package}/bin/systemctl --user is-failed --quiet t3code.service";
+        Type = "oneshot";
+      };
+      wantedBy = [ "graphical-session.target" ];
+    };
   };
 
   time.timeZone = "Europe/Prague";
@@ -700,6 +759,7 @@ in
       "wheel"
     ];
     isNormalUser = true;
+    linger = true; # Start the T3 Code user service at boot, before login.
     shell = pkgs.fish;
   };
 
