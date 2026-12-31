@@ -5,6 +5,9 @@
 - Start Docker at boot so agents can run project tests against databases in containers.
 - Report a daemon that stays down through a Hyprland notification, after login if
   it failed earlier.
+- Keep container output in Docker's own files instead of the system journal, because test
+  databases write gigabytes of it. `docker logs` still shows it. Docker keeps up to 100 MB per
+  container and deletes older output itself. A container keeps the setting it was created with.
 - Don't prune automatically. It would also delete stopped containers that are still wanted.
 
 ## Access

@@ -27,6 +27,7 @@
       nixosConfigurations.nixos = nixpkgs.lib.nixosSystem {
         modules = [
           ./configuration.nix
+          ./development.nix
 
           # MARK: Modules
 
